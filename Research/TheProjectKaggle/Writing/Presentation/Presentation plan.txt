@@ -1,0 +1,24 @@
+introduce self
+introduce project
+explain what Akkadian language is.
+explain context for how it is translated, what it looks like (cuneiform), where it is found, what it is transliterated as, and how it is translated into English by experts.
+
+transition into the why this is useful through
+"not very many experts, but lots of tablets, so automation would be helpful"
+
+explain competition?
+explain options for machine translation. why settled on byt5 model.
+explain the data and its problems.
+- formatting inconsistencies - gap, numbers, etc.
+- inaccuracies in sentence alignment because human translations are done in blocks, not sentences.
+- just so little of it compared to other languages.
+
+explain what I did
+what my results found.
+how this helps / why it is important.
+- shows what model techniques may help or hurt results.
+- consolidates the results of the competition.
+- shows recs for future work.
+
+questions
+thanks

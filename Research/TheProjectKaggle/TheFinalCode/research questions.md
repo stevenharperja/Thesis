@@ -1,0 +1,6 @@
+- Does a longer prefix make better results?
+- Does adding train fine tuning improve solo MBR results?
+- What about eval set is qualitatively different from train.csv?
+    - grammar?
+    - length?
+    - symbols?

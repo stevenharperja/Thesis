@@ -1,0 +1,421 @@
+class AdvSeq2SeqTrainer(Seq2SeqTrainer):
+    def __init__(
+        self, *args,
+        rdrop_alpha=0.0,
+        pgd_enable=False, pgd_steps=3, pgd_eps=1.0, pgd_alpha=0.3,
+        pgd_attack_decoder=True,
+        pgd_loss_weight=1.0,
+
+        # ===== EMA =====
+        ema_enable=False,
+        ema_decay=0.9999,
+        ema_start_step=0,
+        ema_update_every=1,
+        ema_fp32=True,
+        ema_device="cpu",
+        ema_use_for_eval=True,
+        ema_use_for_save=True,
+
+        **kwargs
+    ):
+        super().__init__(*args, **kwargs)
+        self.rdrop_alpha = float(rdrop_alpha)
+
+        self.pgd_enable = bool(pgd_enable)
+        self.pgd_steps  = int(pgd_steps)
+        self.pgd_eps    = float(pgd_eps)
+        self.pgd_alpha  = float(pgd_alpha)
+        self.pgd_attack_decoder = bool(pgd_attack_decoder)
+        self.pgd_loss_weight = float(pgd_loss_weight)
+
+        # ===== EMA fields =====
+        self.ema_enable = bool(ema_enable)
+        self.ema_decay = float(ema_decay)
+        self.ema_start_step = int(ema_start_step)
+        self.ema_update_every = int(ema_update_every)
+        self.ema_fp32 = bool(ema_fp32)
+        self.ema_device = ema_device  # "cpu"/"cuda"/None
+        self.ema_use_for_eval = bool(ema_use_for_eval)
+        self.ema_use_for_save = bool(ema_use_for_save)
+        self.ema: Optional[ModelEMA] = None
+
+        # ===== pad_id init (keep your original) =====
+        self.pad_id = None
+        if self.processing_class is not None:
+            self.pad_id = getattr(self.processing_class, "pad_token_id", None)
+        if self.pad_id is None:
+            base = self.model.module if hasattr(self.model, "module") else self.model
+            self.pad_id = getattr(base.config, "pad_token_id", 0)
+
+        self._last_train_inputs_for_log = None
+        self._last_train_batch_loss = None
+        self._ema_last_global_step = -1
+        
+    def _maybe_log_save_evaluate(self, *args, **kwargs):
+        if self.ema_enable:
+            self._maybe_init_ema()
+    
+            if self.ema is not None:
+                gs = int(getattr(self.state, "global_step", 0))
+                if gs != self._ema_last_global_step:
+                    if not getattr(self, "optimizer_step_was_skipped", False):
+                        self.ema.update(self._ema_target())
+                    self._ema_last_global_step = gs
+    
+        return super()._maybe_log_save_evaluate(*args, **kwargs)
+        
+    def compute_loss(self, model, inputs, return_outputs=False):
+        labels = inputs.get("labels", None)
+
+        if (not model.training) or (labels is None) or (self.rdrop_alpha <= 0):
+            return super().compute_loss(model, inputs, return_outputs=return_outputs)
+
+        # 2 * forward (dropout diff)
+        outputs1 = model(**inputs)
+        outputs2 = model(**inputs)
+
+        if self.label_smoother is not None:
+            ce1 = self.label_smoother(outputs1, labels)
+            ce2 = self.label_smoother(outputs2, labels)
+        else:
+            ce1 = outputs1["loss"] if isinstance(outputs1, dict) else outputs1[0]
+            ce2 = outputs2["loss"] if isinstance(outputs2, dict) else outputs2[0]
+
+        ce = 0.5 * (ce1 + ce2)
+
+        logits1 = outputs1["logits"] if isinstance(outputs1, dict) else outputs1.logits
+        logits2 = outputs2["logits"] if isinstance(outputs2, dict) else outputs2.logits
+
+        kl = _sym_kl_with_mask(logits1.float(), logits2.float(), labels, ignore_index=-100)
+
+
+        loss = ce + self.rdrop_alpha * kl
+
+        if return_outputs:
+            return loss, (outputs1, outputs2)
+        return loss
+        
+    def _ema_target(self):
+        m = getattr(self, "deepspeed", None)
+        if m is None:
+            m = getattr(self, "model_wrapped", None)
+        if m is None:
+            m = self.model
+        return m
+
+    def _maybe_init_ema(self):
+        if (not self.ema_enable) or (self.ema is not None):
+            return
+    
+        gs = int(getattr(self.state, "global_step", 0))
+        if gs < self.ema_start_step:
+            return
+    
+        self.ema = ModelEMA(
+            self._ema_target(),
+            decay=self.ema_decay,
+            device=self.ema_device,
+            use_fp32=self.ema_fp32,
+            update_every=self.ema_update_every,
+        )
+        if self.is_world_process_zero():
+            print(f"[EMA] init at global_step={gs}")
+    
+        
+    def _compute_plain_loss_no_grad(self, model, inputs) -> float:
+        if inputs is None:
+            return float("nan")
+        was_training = model.training
+        model.eval()
+        with torch.no_grad():
+            loss = Seq2SeqTrainer.compute_loss(self, model, inputs, return_outputs=False)
+            if self.args.n_gpu > 1 and hasattr(loss, "mean"):
+                loss = loss.mean()
+            loss_val = float(loss.detach().float().cpu().item())
+        model.train(was_training)
+        return loss_val
+    
+        
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        model.train()
+        inputs = self._prepare_inputs(inputs)
+
+        # cache last batch for logging (only need on main process)
+        if self.is_world_process_zero():
+            self._last_train_inputs_for_log = dict(inputs)
+
+        # ========= 1) calulate clean loss (R-Drop), no backward =========
+        with self.compute_loss_context_manager():
+            clean_loss = self.compute_loss(model, inputs)
+
+        adv_loss_final = None
+
+        # ========= 2) PGD：update delta (autograd.grad), no backward =========
+        if self.pgd_enable and self.pgd_steps > 0:
+            base = model.module if hasattr(model, "module") else model
+            emb_layer = base.get_input_embeddings()
+
+            input_ids = inputs.get("input_ids", None)
+            attention_mask = inputs.get("attention_mask", None)
+            labels = inputs.get("labels", None)
+            if input_ids is None or labels is None:
+                total_loss = clean_loss
+                if self.args.n_gpu > 1:
+                    total_loss = total_loss.mean()
+                total_loss = total_loss / self.args.gradient_accumulation_steps
+                self.accelerator.backward(total_loss)
+                return total_loss.detach()
+
+            pad_id = self.pad_id if self.pad_id is not None else 0
+            decoder_start = getattr(base.config, "decoder_start_token_id", pad_id)
+            if decoder_start is None:
+                decoder_start = pad_id
+
+            decoder_input_ids = inputs.get("decoder_input_ids", None)
+            if decoder_input_ids is None:
+                decoder_input_ids = _shift_right_labels(labels, pad_id, decoder_start)
+
+            decoder_attention_mask = inputs.get("decoder_attention_mask", None)
+            if decoder_attention_mask is None:
+                decoder_attention_mask = decoder_input_ids.ne(pad_id)
+
+            # embeddings
+            with torch.no_grad():
+                enc_embeds = emb_layer(input_ids)
+                enc_mask = _make_mask_from_ids(
+                    input_ids, pad_id, attention_mask=attention_mask, dtype=enc_embeds.dtype
+                )
+
+                if self.pgd_attack_decoder:
+                    dec_embeds = emb_layer(decoder_input_ids)
+                    dec_mask = decoder_attention_mask.to(dec_embeds.dtype).unsqueeze(-1)
+                else:
+                    dec_embeds, dec_mask = None, None
+
+            delta_enc = _pgd_init_delta(enc_embeds, enc_mask, self.pgd_eps)
+            delta_dec = _pgd_init_delta(dec_embeds, dec_mask, self.pgd_eps) if self.pgd_attack_decoder else None
+
+            # ===================== [FIX] PGD 内循环期间禁用参数梯度 =====================
+            _params = list(base.parameters())
+            _req = [p.requires_grad for p in _params]
+            for p in _params:
+                p.requires_grad_(False)
+            # ============================================================================
+
+            for _ in range(self.pgd_steps):
+                delta_enc.requires_grad_(True)
+                if self.pgd_attack_decoder:
+                    delta_dec.requires_grad_(True)
+
+                adv_inputs = dict(inputs)
+                adv_inputs.pop("input_ids", None)
+                adv_inputs.pop("decoder_input_ids", None)
+                adv_inputs["inputs_embeds"] = enc_embeds + delta_enc
+                adv_inputs["attention_mask"] = attention_mask
+
+                if self.pgd_attack_decoder:
+                    adv_inputs["decoder_inputs_embeds"] = dec_embeds + delta_dec
+                    adv_inputs["decoder_attention_mask"] = decoder_attention_mask
+
+                with self.compute_loss_context_manager():
+                    adv_loss = super().compute_loss(model, adv_inputs)
+
+                if self.args.n_gpu > 1:
+                    adv_loss = adv_loss.mean()
+
+                grad_targets = [delta_enc] + ([delta_dec] if self.pgd_attack_decoder else [])
+                grads = torch.autograd.grad(
+                    adv_loss.float(),
+                    grad_targets,
+                    retain_graph=False,
+                    create_graph=False,
+                    allow_unused=True,
+                )
+
+                grad_enc = grads[0]
+                grad_dec = grads[1] if self.pgd_attack_decoder else None
+
+                with torch.no_grad():
+                    if grad_enc is not None:
+                        delta_enc = _pgd_update_delta(delta_enc.detach(), grad_enc.detach(),
+                                                     enc_mask, self.pgd_eps, self.pgd_alpha)
+                    else:
+                        delta_enc = delta_enc.detach()
+
+                    if self.pgd_attack_decoder:
+                        if grad_dec is not None:
+                            delta_dec = _pgd_update_delta(delta_dec.detach(), grad_dec.detach(),
+                                                         dec_mask, self.pgd_eps, self.pgd_alpha)
+                        else:
+                            delta_dec = delta_dec.detach()
+
+            # ===================== [FIX] 恢复参数梯度 =====================
+            for p, r in zip(_params, _req):
+                p.requires_grad_(r)
+            del _params, _req
+            # ===========================================================================================
+
+            # ========= 3) delta -> adv loss =========
+            adv_inputs = dict(inputs)
+            adv_inputs.pop("input_ids", None)
+            adv_inputs.pop("decoder_input_ids", None)
+            adv_inputs["inputs_embeds"] = enc_embeds + delta_enc
+            adv_inputs["attention_mask"] = attention_mask
+            if self.pgd_attack_decoder:
+                adv_inputs["decoder_inputs_embeds"] = dec_embeds + delta_dec
+                adv_inputs["decoder_attention_mask"] = decoder_attention_mask
+
+            with self.compute_loss_context_manager():
+                adv_loss_final = super().compute_loss(model, adv_inputs)
+
+        # ========= 4) merge backward =========
+        total_loss = clean_loss
+        if adv_loss_final is not None:
+            total_loss = total_loss + (self.pgd_loss_weight * adv_loss_final)
+
+        if self.args.n_gpu > 1:
+            total_loss = total_loss.mean()
+
+        total_loss = total_loss / self.args.gradient_accumulation_steps
+        self.accelerator.backward(total_loss)
+
+        return total_loss.detach()
+    
+
+    def _run_eval_loop(self, dataloader, description: str, metric_key_prefix: str, ignore_keys=None):
+        prediction_loss_only = (self.compute_metrics is None) and (not self.args.predict_with_generate)
+
+        if hasattr(self, "evaluation_loop"):
+            return self.evaluation_loop(
+                dataloader,
+                description=description,
+                prediction_loss_only=prediction_loss_only,
+                ignore_keys=ignore_keys,
+                metric_key_prefix=metric_key_prefix,
+            )
+        else:
+            return self.prediction_loop(
+                dataloader,
+                description=description,
+                prediction_loss_only=prediction_loss_only,
+                ignore_keys=ignore_keys,
+                metric_key_prefix=metric_key_prefix,
+            )
+            
+    def _dbg_ema_delta(self, keys):
+        if (not self.is_world_process_zero()) or (self.ema is None):
+            return
+        base = self._ema_target()
+        m = base.module if hasattr(base, "module") else base
+    
+        for k in keys:
+            if k not in self.ema.shadow:
+                print(f"[DBG] {k} not in shadow")
+                continue
+            p = dict(m.named_parameters()).get(k, None)
+            if p is None:
+                print(f"[DBG] {k} not in model params")
+                continue
+    
+            shadow = self.ema.shadow[k]
+            cur = p.detach()
+            # 对齐到 shadow 的 device/dtype 再比较
+            cur = cur.to(device=shadow.device, dtype=shadow.dtype)
+    
+            diff = (shadow - cur)
+            mad = diff.abs().mean().item()
+            mx  = diff.abs().max().item()
+            rel = (diff.float().norm() / (cur.float().norm() + 1e-12)).item()
+            print(f"[DBG] {k}: mean|d|={mad:.3e}, max|d|={mx:.3e}, relL2={rel:.3e}")
+            
+    def _set_gen_kwargs_from_args(self):
+        gen_kwargs = {}
+        if self.args.generation_max_length is not None:
+            gen_kwargs["max_length"] = self.args.generation_max_length
+        if self.args.generation_num_beams is not None:
+            gen_kwargs["num_beams"] = self.args.generation_num_beams
+        self.gather_function = self.accelerator.gather
+        self._gen_kwargs = gen_kwargs
+        
+    def evaluate(self, eval_dataset=None, ignore_keys=None, metric_key_prefix="eval"):
+        self._set_gen_kwargs_from_args()
+
+        try:
+            base = self.model.module if hasattr(self.model, "module") else self.model
+            old = base.config.use_cache
+            base.config.use_cache = True
+            if self.is_world_process_zero() and self.ema is not None:
+                print(f"[DBG] ema_updates={self.ema.num_updates}")
+                self._dbg_ema_delta([
+                    "shared.weight",
+                    "encoder.block.0.layer.0.SelfAttention.q.weight",
+                    "encoder.block.0.layer.0.SelfAttention.k.weight",
+                    "decoder.block.0.layer.0.SelfAttention.q.weight",
+                ])
+        
+            # ===== 1) normal eval =====
+            eval_dataset = eval_dataset if eval_dataset is not None else self.eval_dataset
+            eval_dataloader = self.get_eval_dataloader(eval_dataset)
+        
+            start_time = time.time()
+            output = self._run_eval_loop(
+                eval_dataloader, "Evaluation", metric_key_prefix, ignore_keys=ignore_keys
+            )
+            metrics = dict(output.metrics)
+            metrics.update(speed_metrics(metric_key_prefix, start_time, output.num_samples))
+        
+            # ===== 2) EMA eval (only if enabled + allowed + initialized) =====
+            if self.ema_enable and self.ema_use_for_eval:
+                self._maybe_init_ema()
+                if self.ema is not None:
+                    eval_dataloader_ema = self.get_eval_dataloader(eval_dataset)
+                    self._set_gen_kwargs_from_args()
+                    with self.ema.apply_and_restore(self._ema_target()):
+                        start_time_ema = time.time()
+                        ema_output = self._run_eval_loop(
+                            eval_dataloader_ema, "EMA Evaluation", "ema_eval", ignore_keys=ignore_keys
+                        )
+                        ema_metrics = dict(ema_output.metrics)
+                        ema_metrics.update(speed_metrics("ema_eval", start_time_ema, ema_output.num_samples))
+                    metrics.update(ema_metrics)
+        
+            # ===== 3) log/callback =====
+            self.log(metrics)
+            self.control = self.callback_handler.on_evaluate(self.args, self.state, self.control, metrics)
+        finally:
+            base.config.use_cache = old
+        return metrics
+
+    def save_model(self, output_dir: Optional[str] = None, _internal_call: bool = False):
+        if (not self.ema_enable) or (not self.ema_use_for_save):
+            return super().save_model(output_dir=output_dir, _internal_call=_internal_call)
+    
+        self._maybe_init_ema()
+        if self.ema is None:
+            return super().save_model(output_dir=output_dir, _internal_call=_internal_call)
+    
+        with self.ema.apply_and_restore(self._ema_target()):
+            return super().save_model(output_dir=output_dir, _internal_call=_internal_call)
+            
+    def log(self, logs, *args, **kwargs):
+        # only compute EMA train-batch loss when EMA exists
+        if self.ema_enable and self.is_world_process_zero() and ("loss" in logs):
+            self._maybe_init_ema()
+    
+            if (self._last_train_inputs_for_log is not None):
+                target = self._ema_target()
+    
+                train_batch_loss = self._compute_plain_loss_no_grad(target, self._last_train_inputs_for_log)
+                logs["train_loss"] = train_batch_loss
+    
+                if self.ema is not None:
+                    with self.ema.apply_and_restore(target):
+                        ema_train_batch_loss = self._compute_plain_loss_no_grad(target, self._last_train_inputs_for_log)
+                    logs["ema_train_loss"] = ema_train_batch_loss
+    
+        return super().log(logs, *args, **kwargs)
+
+
+
+---------------------------
+from dpc-t5-train.ipynb

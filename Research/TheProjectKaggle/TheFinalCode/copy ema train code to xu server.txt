@@ -1,0 +1,25 @@
+copy ema train code to xu server/
+verify it runs; train the model. ~ 
+
+if successful, replicate the same ema process in a new conversation doing R-Drop and PGD. ~
+
+
+next locate the Dynamic Context Sampling code inside of 6th's codebase
+see if there are premade datas? or if it is easy to use.
+
+
+
+
+also independently
+take 1st place's synth1 csv and train a new model, same as the method with backtranslation on xu's server. This will stand in place of our grammar generation code.
+	- copied but haven't run yet.
+
+
+I think that will be all we can finish. everything else is bonus if I have the time to research.
+- translation memory
+- multilingual training
+- 
+
+For now, wait to see if the EMA has crashed or not.
+if so, do R-Drop next, then PGD, while I fix EMA.
+and then also do 1st grammar thingy.

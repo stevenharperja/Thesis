@@ -110,3 +110,7 @@ grab MBR code from competition results somewhere
 download my submission code
 have copilot or antigrav look at the mbr and add it to the submission code
 reupload as new kaggle file
+
+
+----------TODO---------
+Attach a scoring column to each output in evaluation.csv. That way I can filter by the lowest on baseline and get interesting examples of what improved/worsened with different technique usage.
